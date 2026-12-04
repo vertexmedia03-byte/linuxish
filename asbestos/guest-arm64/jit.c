@@ -400,6 +400,32 @@ static void put(struct em *e, uint32_t x) {
     e->buf[e->n++] = x;
 }
 
+static unsigned greg_off(int g);
+
+// Pair adjacent pinned guest registers to reduce state-transfer instructions.
+static unsigned pinned_state_store_words(uint32_t *out) {
+    unsigned n = 0;
+    for (int g = 0; g <= G_SP;) {
+        int h1 = pin_of[g];
+        if (h1 < 0) {
+            g++;
+            continue;
+        }
+
+        int h2 = g < G_SP ? pin_of[g + 1] : -1;
+        unsigned off = greg_off(g);
+        if (h2 >= 0 && greg_off(g + 1) == off + 8 && off / 8 < 64) {
+            out[n++] = 0xA9000000u | ((off / 8) << 15) | ((uint32_t) h2 << 10) |
+                (1u << 5) | (uint32_t) h1;
+            g += 2;
+        } else {
+            out[n++] = 0xF9000000u | ((off / 8) << 10) | (1u << 5) | (uint32_t) h1;
+            g++;
+        }
+    }
+    return n;
+}
+
 static unsigned greg_off(int g) {
     return g == G_SP ? offsetof(struct cpu_state, sp) : offsetof(struct cpu_state, regs) + 8 * g;
 }
@@ -412,9 +438,22 @@ static void emit_spill(struct em *e, int g) {
 }
 
 static void emit_flush_dirty(struct em *e) {
-    for (int g = 0; g <= G_SP; g++)
-        if (e->dirty & (1ULL << g))
+    for (int g = 0; g <= G_SP; g++) {
+        if (!(e->dirty & (1ULL << g)))
+            continue;
+        int h1 = e->host[g];
+        int h2 = g < G_SP ? e->host[g + 1] : -1;
+        unsigned off = greg_off(g);
+        if (h1 >= 0 && e->pin[g] < 0 && h2 >= 0 && e->pin[g + 1] < 0 &&
+            (e->dirty & (1ULL << (g + 1))) &&
+            greg_off(g + 1) == off + 8 && off / 8 < 64) {
+            put(e, 0xA9000000u | ((off / 8) << 15) | ((uint32_t) h2 << 10) |
+                (1u << 5) | (uint32_t) h1);
+            g++;
+        } else {
             emit_spill(e, g);
+        }
+    }
 }
 
 static void flush_dirty(struct em *e) {
@@ -688,8 +727,7 @@ static void enter_native(struct em *e) {
 static void make_exit_stub(void) {
     uint32_t stub[40];
     unsigned n = 0;
-    for (int i = 0; i < n_pinned; i++)
-        stub[n++] = 0xF9000000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i];
+    n += pinned_state_store_words(stub + n);
     if (n_pinned)
         stub[n++] = 0xB9000000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC;   // str w15, [x1, #cycle]
     stub[n++] = 0xD61F0100u;   // br x8
@@ -1813,8 +1851,10 @@ static void make_syscall_stub(void) {
     struct em *e = calloc(1, sizeof(*e));
     if (!e)
         return;
-    for (int i = 0; i < n_pinned; i++)
-        put(e, 0xF9000000u | ((greg_off(pin_guest[i]) / 8) << 10) | (1u << 5) | (uint32_t) pin_host[i]);
+    uint32_t stores[16];
+    unsigned n = pinned_state_store_words(stores);
+    for (unsigned i = 0; i < n; i++)
+        put(e, stores[i]);
     if (n_pinned)
         put(e, 0xB9000000u | ((CPU_cycle / 4) << 10) | (1u << 5) | H_CYC);
     mov_imm64(e, 0, INT_SYSCALL);
